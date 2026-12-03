@@ -13,7 +13,8 @@ bold="${FENTOY_FONT_BOLD:-$(fc-match monospace:bold -f '%{file}' 2>/dev/null || 
 
 # ASCII + Latin-1 + arrows + box drawing keeps the fonts small and fast to load.
 range="0x20-0x7E,0xA0-0xFF,0x2190-0x21FF,0x2500-0x259F"
-mk() { grub-mkfont -n "Fox Mono" -r "$range" -s "$2" -o "$out/$3" "$1"; }
+# grub-mkfont warns about OpenType features it ignores; GRUB only needs the glyphs.
+mk() { grub-mkfont -n "Fox Mono" -r "$range" -s "$2" -o "$out/$3" "$1" 2> >(grep -v 'unsupported font feature' >&2); }
 mk "$font" 16 regular16.pf2
 mk "$font" 24 regular24.pf2
 mk "$bold" 24 bold24.pf2

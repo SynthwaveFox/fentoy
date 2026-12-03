@@ -41,7 +41,6 @@ GPT
 
 ```
 sudo pacman -S --needed grub freetype2 fontconfig python dosfstools exfatprogs mtools util-linux
-sudo pacman -S --needed qemu-desktop edk2-ovmf      # for `fentoy test`
 ```
 
 ## Usage
@@ -50,24 +49,6 @@ sudo pacman -S --needed qemu-desktop edk2-ovmf      # for `fentoy test`
 sudo ./fentoy install /dev/sdX          # DESTROYS the drive; asks you to type the path
 cp ~/Downloads/archlinux-*.iso /run/media/$USER/FENTOY/iso/
 sudo ./fentoy update /dev/sdX           # after pulling changes to grub/*.cfg
-sudo setfacl -m u:${USER}:r /dev/sdX   # read-only access for QEMU
-./fentoy test /dev/sdX                  # boot the real stick in QEMU, writes discarded
-```
-
-Try it without a USB stick:
-
-```
-sudo ./fentoy mkimage /tmp/fentoy.img 16G
-sudo ./fentoy copy /tmp/fentoy.img ~/Downloads/archlinux-*.iso
-./fentoy test /tmp/fentoy.img
-```
-
-Headless check (serial console, ANSI stripped), handy for CI:
-
-```
-test/menu-test.sh /tmp/fentoy.img 60 'set timeout=0
-set default=0
-set fb_kargs="console=ttyS0"'
 ```
 
 ## Menu theme
@@ -92,7 +73,6 @@ Per-stick options go in `/fentoy/local.cfg` on the ESP (see
   non-removable disks (override: `FENTOY_ALLOW_FIXED=1`).
 - `install` makes you type the device path.
 - `update` only rewrites the ESP and never touches ISOs or `local.cfg`.
-- `test` runs QEMU with `snapshot=on`, so nothing is written to the stick.
 
 ## Known limits
 
