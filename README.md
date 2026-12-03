@@ -1,6 +1,6 @@
 # fentoy
 
-The Ventoy that's Ventoy't. 🦊
+The Ventoy that's better.
 
 A small multi-ISO UEFI boot stick where every piece is built from source on
 your own machine. Copy ISOs onto the stick, boot, pick one. No prebuilt
