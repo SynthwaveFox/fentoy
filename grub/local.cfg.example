@@ -1,0 +1,16 @@
+# Copy to local.cfg on the ESP (/fentoy/local.cfg) to customize this stick.
+# `fentoy update` never overwrites local.cfg.
+
+# Seconds before auto-booting the default entry (-1 = wait forever).
+#set timeout=10
+#set default=0
+
+# Extra kernel args added to every archiso/casper/live entry.
+#set fb_kargs="nomodeset"
+
+# Screen mode for the graphical menu (default: auto = firmware's native mode).
+# Lower it if text looks tiny on a high-res panel.
+#set gfxmode=1280x800
+
+# Skip the theme and use GRUB's plain text menu.
+#set fb_textmode=1

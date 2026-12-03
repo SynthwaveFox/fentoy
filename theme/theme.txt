@@ -1,0 +1,65 @@
+# fentoy GRUB theme. Black, orange #ff8a00, monospace. No animation.
+# Fonts and PNGs in this folder are generated at install time by theme/build.sh.
+
+title-text: ""
+desktop-color: "#000000"
+terminal-font: "Fox Mono Regular 16"
+terminal-left: "5%"
+terminal-top: "18%"
+terminal-width: "90%"
+terminal-height: "70%"
+
+# ---- header ----
++ label {
+    left = 5%  top = 5%  width = 50%  height = 44
+    text = "FENTOY"
+    font = "Fox Mono Bold 36"
+    color = "#ff8a00"
+}
++ label {
+    left = 5%  top = 5%+48  width = 90%  height = 24
+    text = "multi-iso uefi boot // pick an image"
+    font = "Fox Mono Regular 16"
+    color = "#7a7a7a"
+}
++ image {
+    left = 5%  top = 5%+84  width = 90%  height = 2
+    file = "rule.png"
+}
+
+# ---- menu ----
++ boot_menu {
+    left = 5%  top = 5%+104  width = 90%  height = 84%-120
+    item_font = "Fox Mono Regular 24"
+    item_color = "#c8c8c8"
+    selected_item_font = "Fox Mono Bold 24"
+    selected_item_color = "#000000"
+    selected_item_pixmap_style = "sel_*.png"
+    item_height = 38
+    item_padding = 12
+    item_spacing = 4
+    icon_width = 0
+    icon_height = 0
+    item_icon_space = 0
+    scrollbar = false
+}
+
+# ---- footer ----
++ image {
+    left = 5%  top = 90%  width = 90%  height = 2
+    file = "rule.png"
+}
++ label {
+    id = "__timeout__"
+    left = 5%  top = 90%+14  width = 45%  height = 24
+    text = "booting default in %d s"
+    font = "Fox Mono Regular 16"
+    color = "#ff8a00"
+}
++ label {
+    left = 50%  top = 90%+14  width = 45%  height = 24
+    align = "right"
+    text = "up/down select   enter boot   e edit   c console"
+    font = "Fox Mono Regular 16"
+    color = "#7a7a7a"
+}

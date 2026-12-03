@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+# fentoy: a small, fully-from-source multi-ISO UEFI USB.
+#
+#   fentoy install  <device|image>        wipe + partition + install (destructive)
+#   fentoy update   <device|image>        refresh bootloader + configs, keep ISOs
+#   fentoy mkimage  <file> <size>         create a disk image and install to it
+#   fentoy copy     <device|image> <iso>  copy ISOs onto the data partition
+#   fentoy test     <device|image>        boot it in QEMU/OVMF (writes discarded)
+#
+# Layout (GPT):
+#   p1  512 MiB  FAT32  FENTOY_EFI  EFI/BOOT/BOOTX64.EFI + /fentoy/*.cfg
+#   p2  rest     exFAT  FENTOY      your ISOs (root or /iso)
+
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+ESP_SIZE="${ESP_SIZE:-512MiB}"
+ESP_LABEL="FENTOY_EFI"
+DATA_LABEL="FENTOY"
+
+die()  { echo "fentoy: $*" >&2; exit 1; }
+info() { echo ":: $*"; }
+need() { for c in "$@"; do command -v "$c" >/dev/null || die "missing '$c' (see README for packages)"; done; }
+as_root() { [[ $EUID -eq 0 ]] || die "run as root (sudo)"; }
+
+# ---- target handling --------------------------------------------------------
+# A target is a whole block device (/dev/sda) or a disk image file.
+# For images we attach one loop device per partition using byte offsets, so
+# nothing depends on the kernel's loop partition scanning.
+
+TARGET=""   # what the user passed
+DISK=""     # block device or image path
+P1=""; P2=""
+LOOPS=()
+MNT=""
+
+cleanup() {
+    if [[ -n "$MNT" ]]; then umount "$MNT" 2>/dev/null || true; rmdir "$MNT" 2>/dev/null || true; fi
+    for l in "${LOOPS[@]}"; do losetup -d "$l" 2>/dev/null || true; done
+}
+trap cleanup EXIT
+
+is_image() { [[ -f "$TARGET" ]]; }
+
+set_target() {
+    TARGET="$1"
+    if [[ -f "$TARGET" ]]; then
+        DISK="$TARGET"
+    elif [[ -b "$TARGET" ]]; then
+        [[ "$(lsblk -dno TYPE "$TARGET")" == "disk" ]] \
+            || die "$TARGET is not a whole disk; pass e.g. /dev/sda, not /dev/sda1"
+        DISK="$TARGET"
+    else
+        die "$TARGET is not a block device or image file"
+    fi
+}
+
+devpart() {  # /dev/sda 1 -> /dev/sda1 ; /dev/nvme0n1 1 -> /dev/nvme0n1p1
+    if [[ "$1" =~ [0-9]$ ]]; then echo "${1}p$2"; else echo "${1}$2"; fi
+}
+
+attach_parts() {  # sets P1 P2
+    if is_image; then
+        local i start size l
+        for i in 1 2; do
+            read -r start size < <(sfdisk -d "$DISK" \
+                | awk -v n="$i" -F'[=,]' '/^[^#].*start=/ {c++; if (c==n) {gsub(/ /,""); print $2, $4}}')
+            [[ -n "$start" ]] || die "$DISK has no partition $i"
+            l="$(losetup --find --show --offset $((start * 512)) --sizelimit $((size * 512)) "$DISK")"
+            LOOPS+=("$l")
+            if [[ $i == 1 ]]; then P1="$l"; else P2="$l"; fi
+        done
+    else
+        partprobe "$DISK" 2>/dev/null || blockdev --rereadpt "$DISK" 2>/dev/null || true
+        udevadm settle 2>/dev/null || true
+        P1="$(devpart "$DISK" 1)"; P2="$(devpart "$DISK" 2)"
+        for _ in $(seq 50); do
+            [[ -b "$P1" && -b "$P2" ]] && return 0
+            sleep 0.1
+        done
+        die "partitions on $DISK did not appear"
+    fi
+}
+
+guard_device() {
+    is_image && return 0
+    local rootdisk
+    rootdisk="$(lsblk -no PKNAME "$(findmnt -no SOURCE /)" 2>/dev/null || true)"
+    [[ -n "$rootdisk" && "/dev/$rootdisk" == "$DISK" ]] && die "$DISK holds your root filesystem. No."
+    if lsblk -nro MOUNTPOINTS "$DISK" | grep -q .; then
+        lsblk "$DISK"
+        die "$DISK has mounted partitions; unmount them first"
+    fi
+    if [[ "$(lsblk -dno RM "$DISK")" != "1" && "${FENTOY_ALLOW_FIXED:-}" != "1" ]]; then
+        die "$DISK is not removable. Set FENTOY_ALLOW_FIXED=1 if you really mean it."
+    fi
+}
+
+confirm_wipe() {
+    is_image && return 0
+    echo
+    lsblk -o NAME,SIZE,MODEL,FSTYPE,LABEL "$DISK"
+    echo
+    echo "EVERYTHING on $DISK will be destroyed."
+    read -r -p "Type the device path to continue: " ans
+    [[ "$ans" == "$DISK" ]] || die "aborted"
+}
+
+mount_data() { MNT="$(mktemp -d)"; mount -t exfat "$P2" "$MNT" 2>/dev/null || mount.exfat-fuse "$P2" "$MNT" >/dev/null; }
+unmount()    { sync; umount "$MNT"; rmdir "$MNT"; MNT=""; }
+
+# ---- bootloader -------------------------------------------------------------
+
+build_efi() {  # build_efi <esp-uuid> <outfile>
+    local tmp; tmp="$(mktemp -d)"
+    sed "s/@ESP_UUID@/$1/" "$HERE/grub/embed.cfg" > "$tmp/embed.cfg"
+    grub-mkstandalone \
+        --format=x86_64-efi \
+        --output="$2" \
+        --modules="part_gpt fat search search_fs_uuid configfile" \
+        --locales="" --themes="" --fonts="" \
+        "boot/grub/grub.cfg=$tmp/embed.cfg" >/dev/null
+    rm -rf "$tmp"
+}
+
+install_esp() {
+    local uuid
+    uuid="$(blkid -p -s UUID -o value "$P1")"
+    [[ -n "$uuid" ]] || die "could not read UUID of the ESP"
+    # ESP is written with mtools: no mount needed, no vfat module needed.
+    local tmp; tmp="$(mktemp -d)"
+    info "building BOOTX64.EFI (ESP uuid $uuid)"
+    build_efi "$uuid" "$tmp/BOOTX64.EFI"
+    export MTOOLS_SKIP_CHECK=1
+    # mtools warns about missing geometry on loop devices; harmless.
+    exec 3>&2 2> >(grep -v 'Could not get geometry' >&3)
+    # Migrate sticks made before the rename (foxboot -> fentoy), keeping local.cfg.
+    if mdir -b -i "$P1" ::/foxboot >/dev/null 2>&1 && ! mdir -b -i "$P1" ::/fentoy >/dev/null 2>&1; then
+        info "migrating /foxboot -> /fentoy on the ESP"
+        mmove -i "$P1" ::/foxboot ::/fentoy
+        mdeltree -i "$P1" ::/fentoy/theme 2>/dev/null || true
+    fi
+    mmd -i "$P1" ::/EFI ::/EFI/BOOT ::/fentoy 2>/dev/null || true
+    mcopy -o -i "$P1" "$tmp/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
+    mcopy -o -i "$P1" "$HERE/grub/main.cfg" "$HERE/grub/lib.cfg" "$HERE/grub/local.cfg.example" ::/fentoy/
+    if "$HERE/theme/build.sh" "$tmp/theme" >/dev/null; then
+        mmd -i "$P1" ::/fentoy/theme 2>/dev/null || true
+        mcopy -o -i "$P1" "$tmp"/theme/* ::/fentoy/theme/
+    else
+        info "theme skipped (no font); the menu will use plain text"
+    fi
+    rm -rf "$tmp"
+    exec 2>&3 3>&-
+}
+
+# ---- commands ---------------------------------------------------------------
+
+cmd_install() {
+    [[ $# -ge 1 ]] || die "usage: fentoy install <device|image>"
+    as_root; need sfdisk wipefs mkfs.fat mkfs.exfat grub-mkstandalone grub-mkfont blkid lsblk losetup mcopy python3
+    set_target "$1"
+    guard_device
+    confirm_wipe
+
+    info "partitioning $DISK"
+    wipefs -aq "$DISK"
+    sfdisk -q --label gpt "$DISK" <<EOF
+size=$ESP_SIZE, type=uefi, name="$ESP_LABEL"
+type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name="$DATA_LABEL"
+EOF
+    attach_parts
+
+    info "formatting"
+    mkfs.fat -F 32 -n "$ESP_LABEL" "$P1" >/dev/null
+    mkfs.exfat -L "$DATA_LABEL" "$P2" >/dev/null
+
+    install_esp
+    mount_data; mkdir -p "$MNT/iso"; unmount
+    info "done. Copy .iso files to the FENTOY partition (root or /iso)."
+}
+
+cmd_update() {
+    [[ $# -ge 1 ]] || die "usage: fentoy update <device|image>"
+    as_root; need grub-mkstandalone grub-mkfont blkid mcopy python3
+    set_target "$1"
+    attach_parts
+    local label; label="$(blkid -p -s LABEL -o value "$P1")"
+    [[ "$label" == "$ESP_LABEL" || "$label" == "FOXBOOT_EFI" ]] || die "$DISK doesn't look like a fentoy disk"
+    lsblk -nro MOUNTPOINTS "$P1" | grep -q . && die "unmount $P1 first"
+    install_esp
+    # Relabel pre-rename sticks.
+    if [[ "$label" == "FOXBOOT_EFI" ]]; then
+        fatlabel "$P1" "$ESP_LABEL" >/dev/null 2>&1 || true
+        exfatlabel "$P2" FENTOY >/dev/null 2>&1 || true
+        sfdisk -q --part-label "$DISK" 1 "$ESP_LABEL" 2>/dev/null || true
+        sfdisk -q --part-label "$DISK" 2 FENTOY 2>/dev/null || true
+    fi
+    info "updated bootloader and configs; ISOs and local.cfg untouched"
+}
+
+cmd_mkimage() {
+    [[ $# -ge 2 ]] || die "usage: fentoy mkimage <file> <size, e.g. 16G>"
+    [[ -e "$1" ]] && die "$1 already exists"
+    as_root
+    truncate -s "$2" "$1"
+    cmd_install "$1"
+}
+
+cmd_copy() {
+    [[ $# -ge 2 ]] || die "usage: fentoy copy <device|image> <iso>..."
+    as_root
+    set_target "$1"; shift
+    attach_parts
+    lsblk -nro MOUNTPOINTS "$P2" | grep -q . && die "$P2 is mounted; just copy files into it directly"
+    mount_data
+    mkdir -p "$MNT/iso"
+    for f in "$@"; do
+        [[ "$(basename "$f")" == *" "* ]] && die "'$f' has spaces in its name; GRUB globbing can't handle that, rename it"
+        info "copying $(basename "$f")"
+        cp "$f" "$MNT/iso/"
+    done
+    unmount
+}
+
+find_ovmf() {
+    local c v
+    for c in /usr/share/edk2/x64/OVMF_CODE.4m.fd /usr/share/OVMF/OVMF_CODE_4M.fd \
+             /usr/share/edk2-ovmf/x64/OVMF_CODE.fd /usr/share/OVMF/OVMF_CODE.fd; do
+        [[ -f "$c" ]] || continue
+        v="${c/CODE/VARS}"
+        [[ -f "$v" ]] && { echo "$c $v"; return 0; }
+    done
+    die "OVMF not found (Arch: pacman -S edk2-ovmf)"
+}
+
+cmd_test() {
+    [[ $# -ge 1 ]] || die "usage: fentoy test <device|image> [extra qemu args]"
+    need qemu-system-x86_64
+    local target="$1"; shift
+    if [[ $EUID -eq 0 && -n "${SUDO_USER:-}" ]]; then
+        die "don't run test with sudo (QEMU can't open a window as root). Instead:
+    sudo setfacl -m u:$SUDO_USER:r $target    # read-only, resets on unplug
+    ./fentoy test $target"
+    fi
+    [[ -r "$target" ]] || die "can't read $target. Grant read-only access with:
+    sudo setfacl -m u:$USER:r $target"
+    local code vars varcopy
+    read -r code vars < <(find_ovmf)
+    varcopy="$(mktemp)"; cp "$vars" "$varcopy"
+    local accel=(-accel tcg)
+    [[ -w /dev/kvm ]] && accel=(-accel kvm -cpu host)
+    info "booting $target in QEMU (all disk writes are discarded)"
+    qemu-system-x86_64 "${accel[@]}" -machine q35 -m "${FENTOY_MEM:-4G}" -smp 2 \
+        -drive if=pflash,format=raw,readonly=on,file="$code" \
+        -drive if=pflash,format=raw,file="$varcopy" \
+        -drive if=none,id=stick,format=raw,file="$target",snapshot=on \
+        -device qemu-xhci -device usb-storage,drive=stick,bootindex=0 \
+        "$@"
+    rm -f "$varcopy"
+}
+
+case "${1:-}" in
+    install) shift; cmd_install "$@" ;;
+    update)  shift; cmd_update "$@" ;;
+    mkimage) shift; cmd_mkimage "$@" ;;
+    copy)    shift; cmd_copy "$@" ;;
+    test)    shift; cmd_test "$@" ;;
+    *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac
